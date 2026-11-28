@@ -194,6 +194,22 @@ fn innermost_type_in_the_chain_wins_and_component_modifiers_win_over_it() {
 }
 
 #[test]
+fn display_unit_reaches_the_checked_dae() {
+    let compiled = compile("TypeAttributes.Chain");
+    compiled.dae.inspect(|view| {
+        let display_unit = |name: &str| {
+            view.variables()
+                .find(|(_, variable)| variable.name().as_str() == name)
+                .map(|(_, variable)| variable.display_unit().map(str::to_owned))
+                .unwrap_or_else(|| panic!("missing DAE variable {name}"))
+        };
+        assert_eq!(display_unit("e").as_deref(), Some("degC"));
+        assert_eq!(display_unit("own").as_deref(), Some("K"));
+        assert_eq!(display_unit("s"), None);
+    });
+}
+
+#[test]
 fn outer_modification_wins_over_the_type_chain() {
     let compiled = compile("TypeAttributes.Outer");
     let e = flat_var(&compiled, "h.e");

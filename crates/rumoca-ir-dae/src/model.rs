@@ -190,7 +190,8 @@ pub(crate) use construction_checks::{
 /// ordered conditional statements are the only function-branch owners.
 /// 52 retains constructor-checked whole or scalar B.1c target selections.
 /// 53 retains function branch expression boundaries for checked lexical replay.
-pub const DAE_SCHEMA_VERSION: u16 = 53;
+/// 54 retains each variable's declared `displayUnit` attribute.
+pub const DAE_SCHEMA_VERSION: u16 = 54;
 
 pub use domains::Domains;
 pub(crate) use domains::insert_domain;
@@ -243,6 +244,7 @@ pub(crate) struct VariableAttributesWire {
     max: Option<u32>,
     nominal: Option<u32>,
     unit: Option<String>,
+    display_unit: Option<String>,
     state_select: StateSelect,
     description: Option<String>,
     enumeration: Option<rumoca_core::EnumerationDeclaration>,
@@ -352,6 +354,9 @@ pub struct VariableAttributes<'dae> {
     pub max: Option<ExprId<'dae>>,
     pub nominal: Option<ExprId<'dae>>,
     pub unit: Option<String>,
+    /// The declared `displayUnit` attribute (MLS §4.9.3.1): the unit a tool
+    /// presents the value in, distinct from the `unit` it is computed in.
+    pub display_unit: Option<String>,
     pub state_select: StateSelect,
     pub description: Option<String>,
     /// The declaration of the enumeration type of an enumeration variable
