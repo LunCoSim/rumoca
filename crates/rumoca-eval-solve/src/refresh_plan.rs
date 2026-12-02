@@ -163,6 +163,41 @@ pub fn trace_refresh_plan(model: &solve::SolveModel, name: &str, plan: &RefreshP
     );
 }
 
+/// Debug-only: name the read that cleared a candidate causal certificate.
+fn trace_execution_order_refusal<A: RefreshProgramAccess + ?Sized>(
+    problem: &solve::SolveProblem,
+    block: &A,
+    candidate: bool,
+    plan: &RefreshPlan,
+) {
+    if !candidate
+        || plan.causal_solution_certified
+        || !tracing::enabled!(target: "rumoca_eval_solve::refresh", tracing::Level::DEBUG)
+    {
+        return;
+    }
+    let refusal = plan.causal_execution_refusal(|source| block.source_program(source));
+    let name = |index: usize| {
+        problem
+            .solver_name(index)
+            .unwrap_or_else(|| format!("y{index}"))
+    };
+    match refusal {
+        Some(solve::RefreshExecutionRefusal::ForwardRead { row, target, read }) => tracing::debug!(
+            target: "rumoca_eval_solve::refresh",
+            ?row,
+            target = %name(target),
+            read = %name(read),
+            "causal certificate cleared by a forward read"
+        ),
+        other => tracing::debug!(
+            target: "rumoca_eval_solve::refresh",
+            refusal = ?other,
+            "causal certificate cleared by execution order"
+        ),
+    }
+}
+
 fn trace_algebraic_refresh() -> bool {
     tracing::enabled!(target: "rumoca_eval_solve::refresh", tracing::Level::DEBUG)
 }
@@ -264,6 +299,7 @@ fn build_canonical_algebraic_refresh_plan(
     let causal_solution_certified =
         complete_causal_projection_is_certified(problem, catalog, &rows);
     let mut plan = order_refresh_rows(rows, catalog, state_count, causal_solution_certified)?;
+    trace_execution_order_refusal(problem, catalog, causal_solution_certified, &plan);
     plan.simultaneous_plan = problem.continuous.algebraic_projection_plan.clone();
     plan.simultaneous_block_indices = (0..plan.simultaneous_plan.blocks.len()).collect();
     configure_causal_seed_rows(
@@ -386,6 +422,7 @@ pub fn build_algebraic_refresh_plan(
         "complete algebraic causal-certificate candidate"
     );
     let mut plan = order_refresh_rows(rows, block.block(), state_count, causal_solution_certified)?;
+    trace_execution_order_refusal(problem, block.block(), causal_solution_certified, &plan);
     plan.simultaneous_plan = problem.continuous.algebraic_projection_plan.clone();
     plan.simultaneous_block_indices = (0..plan.simultaneous_plan.blocks.len()).collect();
     configure_causal_seed_rows(
@@ -1616,35 +1653,26 @@ impl RefreshProgramAccess for CanonicalScalarProgramCatalog<'_> {
     }
 }
 
-fn order_refresh_rows<A: RefreshProgramAccess + ?Sized>(
-    rows: Vec<AlgebraicRefreshRow>,
-    block: &A,
-    state_count: usize,
-    causal_solution_certified: bool,
-) -> Result<RefreshPlan, EvalSolveError> {
-    let span = block.first_span();
-    let mut producer_by_target = BTreeMap::new();
-    for (pos, row) in rows.iter().enumerate() {
-        producer_by_target.insert(row.target_index(), pos);
-    }
+/// Kahn order of `rows` under `dependencies_of`, batching ready rows by source
+/// program. Returns the emitted row positions in order and, per row, whether
+/// it was emitted; rows on a dependency cycle are not.
+fn topological_refresh_order<'ops, A: RefreshProgramAccess + ?Sized>(
+    rows: &[AlgebraicRefreshRow],
+    block: &'ops A,
+    span: Option<rumoca_core::Span>,
+    mut dependencies_of: impl FnMut(&AlgebraicRefreshRow, &'ops [solve::LinearOp]) -> Vec<usize>,
+) -> Result<(Vec<usize>, Vec<bool>), EvalSolveError> {
     let mut edges = Vec::new();
     reserve_refresh_vec_capacity(&mut edges, rows.len(), "refresh order edges", span)?;
     edges.resize_with(rows.len(), Vec::new);
     let mut indegree = Vec::new();
     reserve_refresh_vec_capacity(&mut indegree, rows.len(), "refresh order indegree", span)?;
     indegree.resize(rows.len(), 0usize);
-    let mut dependencies = RowDependencyCache::default();
     for (row_pos, row) in rows.iter().enumerate() {
         let Some(ops) = block.source_program(row.source()) else {
             continue;
         };
-        for dep_pos in refresh_row_dependency_positions(
-            row,
-            ops,
-            state_count,
-            &producer_by_target,
-            &mut dependencies,
-        ) {
+        for dep_pos in dependencies_of(row, ops) {
             // Positions are distinct per row and each row is visited once, so
             // no edge repeats.
             if dep_pos == row_pos {
@@ -1666,13 +1694,13 @@ fn order_refresh_rows<A: RefreshProgramAccess + ?Sized>(
             ready.push(rows[idx].source(), idx);
         }
     }
-    let mut ordered = Vec::new();
-    reserve_refresh_vec_capacity(&mut ordered, rows.len(), "ordered refresh rows", span)?;
+    let mut order = Vec::new();
+    reserve_refresh_vec_capacity(&mut order, rows.len(), "ordered refresh rows", span)?;
     let mut emitted = Vec::new();
     reserve_refresh_vec_capacity(&mut emitted, rows.len(), "refresh emitted flags", span)?;
     emitted.resize(rows.len(), false);
     while let Some(row_pos) = ready.pop() {
-        ordered.push(rows[row_pos].clone());
+        order.push(row_pos);
         emitted[row_pos] = true;
         for &next in &edges[row_pos] {
             indegree[next] -= 1;
@@ -1681,6 +1709,57 @@ fn order_refresh_rows<A: RefreshProgramAccess + ?Sized>(
             }
         }
     }
+    Ok((order, emitted))
+}
+
+fn order_refresh_rows<A: RefreshProgramAccess + ?Sized>(
+    rows: Vec<AlgebraicRefreshRow>,
+    block: &A,
+    state_count: usize,
+    causal_solution_certified: bool,
+) -> Result<RefreshPlan, EvalSolveError> {
+    let span = block.first_span();
+    let mut producer_by_target = BTreeMap::new();
+    for (pos, row) in rows.iter().enumerate() {
+        producer_by_target.insert(row.target_index(), pos);
+    }
+    let mut dependencies = RowDependencyCache::default();
+    // A causal solution executes each row's whole evaluated prefix once, in
+    // issued order, and `check_causal_execution_order` proves every read that
+    // prefix performs, guards included. Order by those execution reads first,
+    // so a row whose prefix reads a coordinate outside its value footprint
+    // (a tuple call's argument guarded by an assertion, say) follows that
+    // coordinate's producer. When the execution reads are cyclic, fall back to
+    // the value footprint, as before; the checker still decides.
+    let execution_order = if causal_solution_certified {
+        let order = topological_refresh_order(&rows, block, span, |row, ops| {
+            execution::refresh_row_execution_dependency_positions(
+                row,
+                ops,
+                state_count,
+                &producer_by_target,
+                &mut dependencies,
+            )
+        })?;
+        order.1.iter().all(|emitted| *emitted).then_some(order)
+    } else {
+        None
+    };
+    let (order, emitted) = match execution_order {
+        Some(order) => order,
+        None => topological_refresh_order(&rows, block, span, |row, ops| {
+            refresh_row_dependency_positions(
+                row,
+                ops,
+                state_count,
+                &producer_by_target,
+                &mut dependencies,
+            )
+        })?,
+    };
+    let mut ordered = Vec::new();
+    reserve_refresh_vec_capacity(&mut ordered, rows.len(), "ordered refresh rows", span)?;
+    ordered.extend(order.iter().map(|&row_pos| rows[row_pos].clone()));
     tracing::debug!(
         target: "rumoca_eval_solve::refresh",
         candidate = causal_solution_certified,
