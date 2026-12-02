@@ -110,6 +110,10 @@ impl Session {
         self.query_state.dae = Default::default();
     }
 
+    pub(in crate::session) fn has_structural_overrides(&self) -> bool {
+        !self.structural_override_sources.is_empty()
+    }
+
     pub(in crate::session) fn register_structural_override_sources(
         &self,
         source_map: &mut SourceMap,
@@ -146,6 +150,48 @@ mod tests {
             .compile_model_strict("M")
             .expect("second structural variant should compile");
         assert_eq!(state_scalar_count(second.result()), 4);
+    }
+
+    /// A resolution built before the overrides were set has a source map
+    /// without their virtual sources, or with an earlier value's text.
+    #[test]
+    fn overrides_set_after_resolution_bring_their_own_sources() {
+        for standard_build in [false, true] {
+            let mut session = Session::new(SessionConfig::default());
+            session
+                .add_document(
+                    "input.mo",
+                    "model M\n  parameter Integer n = 3;\n  Real x[n];\nequation\n  der(x) = -x;\nend M;\n",
+                )
+                .expect("fixture should parse");
+            if standard_build {
+                session.build_resolved().expect("fixture should resolve");
+            }
+            for (value, text) in [(None, ""), (Some(2), "2"), (Some(10), "10"), (None, "")] {
+                let overrides = value
+                    .map(|value| ("n".to_string(), StructuralOverride::Int(value)))
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                session.set_structural_overrides(&overrides);
+                let compiled = session.compile_model_strict("M").unwrap_or_else(|report| {
+                    panic!(
+                        "standard={standard_build} {value:?}: {}",
+                        report.failure_summary(3)
+                    )
+                });
+                let expected = value.map_or(3, |value| usize::try_from(value).unwrap());
+                assert_eq!(state_scalar_count(compiled.result()), expected);
+                if value.is_some() {
+                    let target = session
+                        .resolve_strict_compilation_target("M")
+                        .unwrap_or_else(|_| panic!("target resolves"));
+                    let name = structural_override_source_name(&QualifiedName::from_dotted("n"));
+                    let map = &target.resolved.inner().source_map;
+                    let id = map.get_id(&name).expect("override source is mapped");
+                    assert_eq!(map.get_source(id).unwrap().1, text);
+                }
+            }
+        }
     }
 
     fn state_scalar_count(result: &crate::session::CompilationResult) -> usize {
