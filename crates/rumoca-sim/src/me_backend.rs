@@ -144,7 +144,9 @@ impl BackendSimulationSession {
     }
 
     pub(crate) fn visible_value_vector(&self, values: &mut Vec<f64>) -> Result<u64, SimError> {
-        self.session.visible_value_vector(values).map_err(Into::into)
+        self.session
+            .visible_value_vector(values)
+            .map_err(Into::into)
     }
 
     #[cfg(feature = "solver-rk45")]
