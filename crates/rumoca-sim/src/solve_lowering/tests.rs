@@ -16,6 +16,7 @@ mod call_dependency_precision;
 #[cfg(feature = "solver-rk45")]
 mod cartesian_euler;
 mod coincident_strict;
+mod pre_discrete_equations;
 #[cfg(not(target_arch = "wasm32"))]
 mod compiled_messages;
 #[cfg(all(feature = "solver-diffsol", feature = "solver-rk45"))]
