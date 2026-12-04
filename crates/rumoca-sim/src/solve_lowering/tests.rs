@@ -34,7 +34,9 @@ mod initial_relation_geometry;
 mod initial_relation_truth;
 #[cfg(all(feature = "solver-diffsol", feature = "solver-rk45"))]
 mod input_batches;
+mod implicit_sampled_reads;
 mod jacobian_source_trajectories;
+mod loop_bound_sampled_reads;
 mod noevent_assertions;
 #[cfg(all(not(target_arch = "wasm32"), feature = "solver-rk45"))]
 mod ordinary_fmi_reads;
