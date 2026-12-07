@@ -132,20 +132,21 @@ fn explicit_element<'dae>(
     })
 }
 
-/// The scalar component `scalar` of a row expression: the expression itself
-/// when it is scalar, or the matching element of a list of scalar rows (the
-/// row-major projection of a `for` family).
+/// The scalar component `scalar` of a row expression: the matching element of
+/// a list of scalar rows (the row-major projection of a `for` family), or the
+/// expression itself when it is a single scalar row.
+///
+/// A list is a list whatever its length: the projection of a one-iteration
+/// `for` family is the one-element list `{row}`, whose scalar count is 1 like
+/// a bare row's, and its scalar is still that element, not the list.
 fn scalar_component<'dae>(
     view: dae::DaeView<'dae>,
     expression: dae::ExprId<'dae>,
     scalar: usize,
 ) -> Option<dae::ExprId<'dae>> {
     let node = view.expression(expression)?;
-    if node.value_type().scalar_count()? == 1 {
-        return (scalar == 0).then_some(expression);
-    }
     let dae::ExpressionOperation::Array(elements) = node.operation() else {
-        return None;
+        return (node.value_type().scalar_count()? == 1 && scalar == 0).then_some(expression);
     };
     let mut remaining = scalar;
     for element in elements.iter() {
