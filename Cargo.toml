@@ -164,6 +164,7 @@ rumoca-msl-quality = { path = "crates/rumoca-msl-quality" }
 # External dependencies
 anyhow = "1.0"
 mimalloc = "0.1"
+libm = { version = "0.2.16", default-features = false }
 libmimalloc-sys = "0.1"
 num_cpus = "1.17"
 blake3 = "1.5"

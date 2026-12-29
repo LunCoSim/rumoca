@@ -541,7 +541,7 @@ fn adapt_step(step: f64, error_norm: f64) -> f64 {
     if error_norm <= 0.0 {
         return (step * 5.0).max(MIN_STEP);
     }
-    let factor = (0.9 * error_norm.powf(-0.2)).clamp(0.2, 5.0);
+    let factor = (0.9 * rumoca_solver::real_math::pow(error_norm, -0.2)).clamp(0.2, 5.0);
     (step * factor).max(MIN_STEP)
 }
 

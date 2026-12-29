@@ -70,42 +70,16 @@ impl DenseStageMatrix {
         Ok(step.as_slice().to_vec())
     }
 
-    /// `-pinv(A) * residual` from a thin SVD, truncating singular values at or
-    /// below [`Self::threshold`] of the largest. faer runs sequentially here
-    /// (no parallel backend is enabled), so the result is deterministic.
-    #[cfg(kani)]
+    /// `-pinv(A) * residual` from an SVD, truncating singular values at or
+    /// below [`Self::threshold`] of the largest. nalgebra's SVD is scalar
+    /// arithmetic in a fixed order, so the step, and with it the choice of
+    /// states, has the same bits on every processor.
     fn minimum_norm_solve(&self, residual: &[f64]) -> Result<DVector<f64>, DenseBasisError> {
-        // Kani cannot build faer (global assembly in pulp); the proof build
-        // keeps the nalgebra pseudo-inverse this step replaced.
         let svd = nalgebra::linalg::SVD::try_new(self.0.clone(), true, true, f64::EPSILON, 4096)
             .ok_or(DenseBasisError::Decomposition)?;
         let threshold = self.threshold(svd.singular_values.amax());
         svd.solve(&(-DVector::from_column_slice(residual)), threshold)
             .map_err(|_| DenseBasisError::Decomposition)
-    }
-
-    #[cfg(not(kani))]
-    fn minimum_norm_solve(&self, residual: &[f64]) -> Result<DVector<f64>, DenseBasisError> {
-        let (rows, columns) = self.0.shape();
-        let matrix = faer::Mat::<f64>::from_fn(rows, columns, |r, c| self.0[(r, c)]);
-        let svd = matrix
-            .thin_svd()
-            .map_err(|_| DenseBasisError::Decomposition)?;
-        let (u, s, v) = (svd.U(), svd.S().column_vector(), svd.V());
-        let largest = (0..s.nrows()).map(|k| s[k].abs()).fold(0.0, f64::max);
-        let threshold = self.threshold(largest);
-        let mut step = DVector::zeros(columns);
-        for k in 0..s.nrows() {
-            if s[k] <= threshold {
-                continue;
-            }
-            let projection: f64 = (0..rows).map(|r| u[(r, k)] * -residual[r]).sum();
-            let weight = projection / s[k];
-            for c in 0..columns {
-                step[c] += v[(c, k)] * weight;
-            }
-        }
-        Ok(step)
     }
 
     /// Choose a complete dependent basis and return its independent complement.

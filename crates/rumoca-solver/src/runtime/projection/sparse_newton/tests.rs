@@ -1,8 +1,3 @@
-use faer::{
-    Col,
-    prelude::Solve,
-    sparse::{SparseColMat, Triplet},
-};
 use nalgebra::DMatrix;
 use rumoca_core::{SourceId, Span};
 use rumoca_ir_solve::{PatternDerivation, PatternProvenance};
@@ -58,28 +53,20 @@ fn try_fresh_solution(
     variable_scales: &[f64],
     pattern: &StructuralPattern,
 ) -> Option<DVector<f64>> {
-    let triplets = pattern
-        .nonzero_coordinates()
-        .into_iter()
-        .map(|(row, column)| {
-            Triplet::new(
-                row,
-                column,
-                matrix[(row, column)] * valid_variable_scale(variable_scales[column])
-                    / valid_variable_scale(row_scales[row]),
-            )
-        })
-        .collect::<Vec<_>>();
-    let sparse =
-        SparseColMat::try_new_from_triplets(matrix.nrows(), matrix.ncols(), &triplets).unwrap();
-    let solution = sparse
-        .sp_lu()
-        .ok()?
-        .solve(&Col::from_fn(rhs.len(), |row| rhs[row]));
+    let mut system = SparseLuSystem::new(matrix.nrows(), pattern.nonzero_coordinates())?;
+    system.fill(|_, row, column| {
+        matrix[(row, column)] * valid_variable_scale(variable_scales[column])
+            / valid_variable_scale(row_scales[row])
+    });
+    if !system.refactor_if_changed() {
+        return None;
+    }
+    let mut solution = rhs.clone();
+    system.solve_in_place(solution.as_mut_slice());
     solution
         .iter()
         .all(|value| value.is_finite())
-        .then(|| DVector::from_iterator(rhs.len(), solution.iter().copied()))
+        .then_some(solution)
 }
 
 fn assert_same_bits(actual: &DVector<f64>, expected: &DVector<f64>) {

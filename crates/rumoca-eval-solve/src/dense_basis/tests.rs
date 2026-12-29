@@ -54,16 +54,6 @@ fn dependent_columns_must_be_independent_and_all_inputs_finite() {
     ));
 }
 
-/// The nalgebra SVD pseudo-inverse step the faer thin SVD replaced, with the
-/// same relative truncation.
-fn nalgebra_reference(matrix: &DenseStageMatrix, residual: &[f64]) -> DVector<f64> {
-    let svd = nalgebra::linalg::SVD::try_new(matrix.0.clone(), true, true, f64::EPSILON, 4096)
-        .expect("reference SVD converges");
-    let threshold = matrix.threshold(svd.singular_values.amax());
-    svd.solve(&(-DVector::from_column_slice(residual)), threshold)
-        .expect("reference solve")
-}
-
 /// A deterministic dense stage with a rank deficiency: its last two rows
 /// are combinations of the others.
 fn deficient_stage() -> (DenseStageMatrix, Vec<f64>) {
@@ -85,39 +75,14 @@ fn deficient_stage() -> (DenseStageMatrix, Vec<f64>) {
     )
 }
 
+/// The recorded bits hold on every platform: the step decides which states a
+/// model gets, so a processor-dependent kernel must not form it.
 #[test]
-fn thin_svd_correction_matches_the_nalgebra_pseudo_inverse_and_repeats_exactly() {
-    let fixtures = [
-        (
-            DenseStageMatrix::new(2, 3, &[1., 1., 0., 2., 2., 0.]).unwrap(),
-            vec![2., 4.],
-        ),
-        (
-            DenseStageMatrix::new(2, 4, &[1., 100., 1., 0., 0., 0., 0., 1.]).unwrap(),
-            vec![1., -3.],
-        ),
-        (
-            DenseStageMatrix::new(2, 3, &[1., 2., 0., 0., 0., 1.]).unwrap(),
-            vec![0.5, 2.],
-        ),
-        deficient_stage(),
-    ];
-    for (matrix, residual) in &fixtures {
-        let step = matrix.correction(residual).unwrap();
-        let reference = nalgebra_reference(matrix, residual);
-        // Both are the minimum-norm least-squares solution on the same
-        // numerical range; they agree to roundoff scaled by the step.
-        let scale = reference.amax().max(1.0);
-        for (value, expected) in step.iter().zip(reference.iter()) {
-            assert!(
-                (value - expected).abs() <= 1e-10 * scale,
-                "{step:?} vs {reference:?}"
-            );
-        }
-        assert_eq!(
-            step,
-            matrix.correction(residual).unwrap(),
-            "run-to-run determinism"
-        );
-    }
+fn a_rank_deficient_correction_has_the_recorded_bits() {
+    let (matrix, residual) = deficient_stage();
+    let step = matrix.correction(&residual).unwrap();
+    let digest = step.iter().fold(0_u64, |digest, value| {
+        digest.rotate_left(7) ^ value.to_bits()
+    });
+    assert_eq!(digest, 0x6fe6_0049_3919_4339, "{digest:#018x}");
 }

@@ -29,11 +29,13 @@ mod test_fixtures;
 pub mod timeline;
 mod verification;
 
-#[cfg(not(kani))]
 pub use report_payload::{
     SimulationRequestSummary, SimulationRunMetrics, build_simulation_metrics_value,
     build_simulation_payload, projection_fallbacks_value,
 };
+#[cfg(not(kani))]
+/// The portable elementary functions, for solver backends.
+pub use rumoca_core::real_math;
 #[cfg(not(kani))]
 pub use runtime::eval_at::{EvalAtReport, EvalAtSlot};
 #[cfg(not(kani))]

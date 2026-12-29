@@ -5,13 +5,21 @@
 //! factorization is computed once; a numeric factorization is redone only when
 //! a stored value changed bitwise since the last one. Callers write values in
 //! storage order (`coordinates`) and keep any scaling of their own.
+//!
+//! The factorization is always the simplicial one. faer's supernodal path runs
+//! dense kernels chosen from the vector width and fused multiply-add of the
+//! processor, so its last digits differ between machines; the simplicial path
+//! is scalar arithmetic in a fixed order and gives the same bits everywhere.
 
 use faer::{
     Conj, MatMut, Par,
     dyn_stack::{MemBuffer, MemStack, StackReq},
     sparse::{
         SparseColMat, Triplet,
-        linalg::lu::{LuRef, NumericLu, SymbolicLu, factorize_symbolic_lu},
+        linalg::{
+            SupernodalThreshold,
+            lu::{LuRef, LuSymbolicParams, NumericLu, SymbolicLu, factorize_symbolic_lu},
+        },
     },
 };
 
@@ -61,7 +69,11 @@ impl SparseLuSystem {
             .map(|(column, row)| Triplet::new(row, column, 0.0))
             .collect::<Vec<_>>();
         let matrix = SparseColMat::try_new_from_triplets(dimension, dimension, &triplets).ok()?;
-        let symbolic = factorize_symbolic_lu(matrix.symbolic(), Default::default()).ok()?;
+        let params = LuSymbolicParams {
+            supernodal_flop_ratio_threshold: SupernodalThreshold::FORCE_SIMPLICIAL,
+            ..Default::default()
+        };
+        let symbolic = factorize_symbolic_lu(matrix.symbolic(), params).ok()?;
         let workspace = SparseWorkspace::new(&symbolic, faer::get_global_parallelism())?;
         let coordinates = matrix
             .as_ref()
@@ -164,18 +176,28 @@ impl SparseLuSystem {
         let NumericFactor::Ready(numeric) = &self.factorization else {
             return false;
         };
-        let rows = rhs.len();
-        // Only checked factorization of this owner's immutable CSC structure
-        // constructs Ready; cloning preserves that pair, and refactoring takes
-        // it out of Ready before mutating numeric storage.
-        let factor = LuRef::new_unchecked(&self.symbolic, numeric);
-        factor.solve_in_place_with_conj(
-            Conj::No,
-            MatMut::from_column_major_slice_mut(rhs, rows, 1),
-            self.workspace.parallelism,
-            MemStack::new(&mut self.workspace.storage),
-        );
+        self.workspace.solve(&self.symbolic, numeric, rhs);
         true
+    }
+
+    /// [`Self::solve_in_place`] for a shared owner: the scratch space is
+    /// allocated for this one solve.
+    pub fn solve_shared(&self, rhs: &mut [f64]) -> bool {
+        let NumericFactor::Ready(numeric) = &self.factorization else {
+            return false;
+        };
+        self.workspace.clone().solve(&self.symbolic, numeric, rhs);
+        true
+    }
+}
+
+impl std::fmt::Debug for SparseLuSystem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SparseLuSystem")
+            .field("dimension", &self.matrix.nrows())
+            .field("coordinates", &self.coordinates)
+            .field("values", &self.matrix.val())
+            .finish_non_exhaustive()
     }
 }
 
@@ -196,6 +218,24 @@ impl SparseWorkspace {
             requirements,
             storage: MemBuffer::try_new(requirements).ok()?,
         })
+    }
+
+    /// Only checked factorization of the owner's immutable CSC structure
+    /// constructs `NumericFactor::Ready`; cloning preserves that pair, and
+    /// refactoring takes it out of `Ready` before mutating numeric storage.
+    fn solve(
+        &mut self,
+        symbolic: &SymbolicLu<usize>,
+        numeric: &NumericLu<usize, f64>,
+        rhs: &mut [f64],
+    ) {
+        let rows = rhs.len();
+        LuRef::new_unchecked(symbolic, numeric).solve_in_place_with_conj(
+            Conj::No,
+            MatMut::from_column_major_slice_mut(rhs, rows, 1),
+            self.parallelism,
+            MemStack::new(&mut self.storage),
+        );
     }
 }
 
@@ -231,6 +271,26 @@ mod tests {
         let mut rhs = [2.0, 9.0];
         assert!(system.solve_in_place(&mut rhs));
         assert!((rhs[0] - 1.0).abs() < 1.0e-15 && (rhs[1] - 2.0).abs() < 1.0e-15);
+    }
+
+    /// A dense block is where faer would choose its supernodal, processor
+    /// dependent path. The recorded bits hold on every platform.
+    #[test]
+    fn a_dense_block_solves_to_the_recorded_bits() {
+        let dimension = 48;
+        let coordinates = (0..dimension).flat_map(|row| (0..dimension).map(move |c| (row, c)));
+        let mut system = SparseLuSystem::new(dimension, coordinates).expect("structure");
+        system.fill(|_, row, column| {
+            let spread = ((row * 31 + column * 17) % 23) as f64 / 7.0;
+            if row == column { 40.0 + spread } else { spread }
+        });
+        assert!(system.refactor_if_changed());
+        let mut rhs: Vec<f64> = (0..dimension).map(|row| row as f64 / 3.0 - 5.0).collect();
+        assert!(system.solve_shared(&mut rhs));
+        let digest = rhs.iter().fold(0_u64, |digest, value| {
+            digest.rotate_left(7) ^ value.to_bits()
+        });
+        assert_eq!(digest, 0x9c2d_a3f6_bdc4_6947, "{digest:#018x}");
     }
 
     #[test]

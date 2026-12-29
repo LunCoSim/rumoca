@@ -7,14 +7,11 @@
 //! Equations", SIAM 1996, section 7.2 and the scaled stopping criteria of
 //! section 7.2.1.
 
-use faer::{
-    Col,
-    prelude::Solve,
-    sparse::{SparseColMat, Triplet, linalg::solvers::Lu},
-};
 use nalgebra::{DMatrix, DVector};
 use rumoca_eval_solve::tensor_policy::{LinearSolveKernel, select_linear_solve_kernel};
 use rumoca_ir_solve as solve;
+
+use crate::sparse_lu::SparseLuSystem;
 
 use super::{
     AlgebraicProjectionModel, BlockJacobian, ImplicitProjectionModel, RuntimeSolveError,
@@ -483,16 +480,10 @@ fn sparse_scaled_newton_delta(
     if let Some(cache) = cache {
         return cache.solve_scaled(matrix, rhs, row_scales, variable_scales, structure);
     }
-    let triplets = structure
-        .nonzero_coordinates()
-        .into_iter()
-        .map(|(row, column)| {
-            let value = matrix[(row, column)] * valid_variable_scale(variable_scales[column])
-                / valid_variable_scale(row_scales[row]);
-            Triplet::new(row, column, value)
-        })
-        .collect::<Vec<_>>();
-    solve_sparse_triplets(dimension, rhs, &triplets)
+    solve_sparse(rhs, structure, |row, column| {
+        matrix[(row, column)] * valid_variable_scale(variable_scales[column])
+            / valid_variable_scale(row_scales[row])
+    })
 }
 
 #[cfg(test)]
@@ -505,44 +496,25 @@ pub(super) fn sparse_newton_delta(
     if structure.rows() as usize != dimension || structure.columns() as usize != dimension {
         return None;
     }
-    let triplets = sparse_triplets(matrix, structure);
-    solve_sparse_triplets(dimension, rhs, &triplets)
+    solve_sparse(rhs, structure, |row, column| matrix[(row, column)])
 }
 
-fn solve_sparse_triplets(
-    dimension: usize,
+fn solve_sparse(
     rhs: &DVector<f64>,
-    triplets: &[Triplet<usize, usize, f64>],
+    structure: &solve::StructuralPattern,
+    value: impl Fn(usize, usize) -> f64,
 ) -> Option<DVector<f64>> {
-    let sparse =
-        SparseColMat::<usize, f64>::try_new_from_triplets(dimension, dimension, triplets).ok()?;
-    let factorization = sparse.sp_lu().ok()?;
-    solve_with_sparse_factor(&factorization, rhs)
-}
-
-fn solve_with_sparse_factor(
-    factorization: &Lu<usize, f64>,
-    rhs: &DVector<f64>,
-) -> Option<DVector<f64>> {
-    let dimension = rhs.len();
-    let sparse_rhs = Col::from_fn(dimension, |row| rhs[row]);
-    let solution = factorization.solve(&sparse_rhs);
+    let mut system = SparseLuSystem::new(rhs.len(), structure.nonzero_coordinates())?;
+    system.fill(|_, row, column| value(row, column));
+    if !system.refactor_if_changed() {
+        return None;
+    }
+    let mut solution = rhs.clone();
+    system.solve_in_place(solution.as_mut_slice());
     solution
         .iter()
         .all(|value| value.is_finite())
-        .then(|| DVector::from_iterator(dimension, solution.iter().copied()))
-}
-
-#[cfg(test)]
-fn sparse_triplets(
-    matrix: &DMatrix<f64>,
-    structure: &solve::StructuralPattern,
-) -> Vec<Triplet<usize, usize, f64>> {
-    structure
-        .nonzero_coordinates()
-        .into_iter()
-        .map(|(row, column)| Triplet::new(row, column, matrix[(row, column)]))
-        .collect()
+        .then_some(solution)
 }
 
 /// `structure` when it is shaped like `jacobian`.
